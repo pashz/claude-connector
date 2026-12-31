@@ -4,6 +4,7 @@
 catalog:
   source_path: data/domains.json
   record_type: domain
+  plural: domains
 
   # Maps source JSON fields → normalized catalog shape used by search/recommend tools.
   fields:

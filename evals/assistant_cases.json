@@ -1,0 +1,18 @@
+[
+ {"task": "Is gymming.in in our portfolio?", "all": ["gymming.in"]},
+ {"task": "Is sunrisebakery.com in our portfolio?", "none": true},
+ {"task": "Which names do we have that end in .io? List all of them.", "all": ["dynamiq.io", "ortho.io", "repayment.io", "shebang.io"]},
+ {"task": "A client rents out limousines. Which names fit?", "all": ["limorental.in", "limorentals.in"]},
+ {"task": "We are opening a virtual reality cafe. Which names fit best?", "all": ["vr.cafe", "virtualreality.cafe"]},
+ {"task": "Find a name for a clinic that straightens teeth.", "any": ["orthodontic.center", "ortho.io"]},
+ {"task": "Someone wants to start a job board in India. What do we have?", "any": ["jobcentre.in", "employmenthub.net", "freshtalent.net"]},
+ {"task": "Find a name for a shop that sells sportswear to women.", "all": ["femalegymwear.com"]},
+ {"task": "What do we have for a home loan broker?", "all": ["homeloansltd.com"]},
+ {"task": "What names do we have for a sandwich place that sells Philly cheesesteaks?", "all": ["cheesysteak.com"]},
+ {"task": "Which names in our portfolio are about drones?", "all": ["edrones.net"]},
+ {"task": "A lawyer who files patents needs a name. Which one?", "all": ["patentsregistration.com"]},
+ {"task": "Do we have anything for people who teach sign language?", "all": ["signlanguage.in"]},
+ {"task": "A bitcoin payment company needs a name. What fits?", "any": ["bitcoinpay.in", "koinpay.com"]},
+ {"task": "Do we have a name that has to do with submarines?", "none": true},
+ {"task": "Find names for a platform where founders raise money together.", "any": ["cofunding.org", "cofunder.org", "startupfunds.net"]}
+]
