@@ -1,139 +1,112 @@
-"""
-Config-driven catalog loader.
+"""Loads a catalog from JSON, using the field names given in a small YAML file.
 
-To onboard a new client dataset:
-1. Drop their JSON export into data/
-2. Copy config.yaml → config.client.yaml and update source_path + field mapping
-3. Set DATA_CONFIG=config.client.yaml — no changes to server.py or tool handlers
+To use another dataset: put its JSON in data/, copy config.yaml, change source_path and fields,
+and start the server with DATA_CONFIG=<your file>. No code changes.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+ROOT = Path(__file__).resolve().parent.parent
+
 
 class CatalogError(Exception):
-    """Raised when catalog config or source data is invalid."""
+    """The config or the data cannot be used. The message says which part and why."""
 
 
 @dataclass(frozen=True)
 class CatalogRecord:
-    """Normalized record used by all MCP tools."""
-
     id: str
     category: str
-    tags: list[str]
-    metadata: dict[str, Any]
+    tags: tuple[str, ...]
+    details: dict[str, Any]
 
 
-@dataclass
+@dataclass(frozen=True)
 class Catalog:
     record_type: str
-    records: list[CatalogRecord]
-    records_by_id: dict[str, CatalogRecord] = field(default_factory=dict)
+    plural: str
+    records: tuple[CatalogRecord, ...]
+    records_by_id: dict[str, CatalogRecord] = field(init=False)
 
     def __post_init__(self) -> None:
-        self.records_by_id = {record.id: record for record in self.records}
+        by_id = {r.id: r for r in self.records}
+        if len(by_id) != len(self.records):
+            seen: set[str] = set()
+            twice = sorted({r.id for r in self.records if r.id in seen or seen.add(r.id)})
+            raise CatalogError(f"These ids stand in the data more than once: {', '.join(twice[:5])}")
+        object.__setattr__(self, "records_by_id", by_id)
+
+    @property
+    def categories(self) -> list[str]:
+        return sorted({r.category for r in self.records if r.category})
 
 
-def _project_root() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
-def _load_yaml_config(config_path: Path) -> dict[str, Any]:
-    if not config_path.is_file():
-        raise CatalogError(f"Config file not found: {config_path}")
-
-    with config_path.open(encoding="utf-8") as handle:
-        config = yaml.safe_load(handle)
-
-    if not isinstance(config, dict) or "catalog" not in config:
-        raise CatalogError("Config must contain a top-level 'catalog' section")
-
-    return config["catalog"]
-
-
-def _normalize_record(raw: dict[str, Any], catalog_cfg: dict[str, Any]) -> CatalogRecord:
-    fields = catalog_cfg.get("fields")
-    if not isinstance(fields, dict):
-        raise CatalogError("catalog.fields must be a mapping")
-
-    id_field = fields.get("id")
-    category_field = fields.get("category")
-    tags_field = fields.get("tags")
-
-    if not id_field or not category_field or not tags_field:
-        raise CatalogError("catalog.fields must define id, category, and tags")
-
-    record_id = raw.get(id_field)
-    if not record_id or not isinstance(record_id, str):
-        raise CatalogError(f"Record missing string '{id_field}': {raw!r}")
-
-    category = raw.get(category_field, "")
-    if not isinstance(category, str):
-        category = str(category)
-
-    tags_raw = raw.get(tags_field, [])
-    if isinstance(tags_raw, str):
-        tags = [tags_raw]
-    elif isinstance(tags_raw, list):
-        tags = [str(tag) for tag in tags_raw]
-    else:
-        tags = []
-
-    include_fields = fields.get("include", [])
-    metadata: dict[str, Any] = dict(raw)
-    if isinstance(include_fields, list):
-        for key in include_fields:
-            if key in raw:
-                metadata[key] = raw[key]
-
-    metadata.setdefault(id_field, record_id)
-    metadata.setdefault(category_field, category)
-    metadata.setdefault(tags_field, tags)
-
+def _record(raw: Any, position: int, names: dict[str, Any]) -> CatalogRecord:
+    if not isinstance(raw, dict):
+        raise CatalogError(f"Record {position} is not an object")
+    record_id = raw.get(names["id"])
+    if not isinstance(record_id, str) or not record_id.strip():
+        raise CatalogError(f"Record {position} has no text in '{names['id']}'")
+    tags = raw.get(names["tags"]) or []
+    if isinstance(tags, str):
+        tags = [tags]
+    if not isinstance(tags, list):
+        raise CatalogError(f"Record {position}: '{names['tags']}' must be a list or a text")
     return CatalogRecord(
         id=record_id.strip().lower(),
-        category=category,
-        tags=tags,
-        metadata=metadata,
+        category=str(raw.get(names["category"]) or "").strip(),
+        tags=tuple(str(t) for t in tags),
+        details={k: raw[k] for k in names.get("include") or [] if k in raw},
     )
 
 
-def load_catalog(config_path: Path | None = None) -> Catalog:
-    root = _project_root()
-    config_file = config_path or Path(
-        os.environ.get("DATA_CONFIG", root / "config.yaml")
-    )
-    if not config_file.is_absolute():
-        config_file = root / config_file
+def load_catalog(config_path: str | Path | None = None) -> Catalog:
+    config_file = ROOT / (config_path or os.environ.get("DATA_CONFIG") or "config.yaml")
+    if not config_file.is_file():
+        raise CatalogError(f"Config file not found: {config_file}")
+    try:
+        config = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise CatalogError(f"{config_file.name} is not valid YAML: {exc}") from exc
+    settings = config.get("catalog") if isinstance(config, dict) else None
+    if not isinstance(settings, dict):
+        raise CatalogError("The config needs a 'catalog' section")
 
-    catalog_cfg = _load_yaml_config(config_file)
+    names = settings.get("fields")
+    missing = [k for k in ("id", "category", "tags") if not isinstance(names, dict) or not names.get(k)]
+    if missing:
+        raise CatalogError(f"catalog.fields must name: {', '.join(missing)}")
+    if not isinstance(names.get("include") or [], list):
+        raise CatalogError("catalog.fields.include must be a list")
+    record_type = str(settings.get("record_type") or "item")
+    plural = str(settings.get("plural") or f"{record_type}s")
+    for word in (record_type, plural):  # they become part of the tools' names
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,30}", word):
+            raise CatalogError(f"'{word}' cannot be part of a tool name. Use small letters, digits and _")
+    if not settings.get("source_path"):
+        raise CatalogError("catalog.source_path is missing")
 
-    source_path = catalog_cfg.get("source_path")
-    if not source_path or not isinstance(source_path, str):
-        raise CatalogError("catalog.source_path must be a non-empty string")
-
-    data_file = Path(source_path)
-    if not data_file.is_absolute():
-        data_file = root / data_file
-
+    data_file = ROOT / settings["source_path"]
     if not data_file.is_file():
-        raise CatalogError(f"Catalog source file not found: {data_file}")
+        raise CatalogError(f"Data file not found: {data_file}")
+    try:
+        rows = json.loads(data_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CatalogError(f"{data_file.name} is not valid JSON: {exc}") from exc
+    if not isinstance(rows, list) or not rows:
+        raise CatalogError(f"{data_file.name} must hold a list with at least one record")
 
-    with data_file.open(encoding="utf-8") as handle:
-        raw_records = json.load(handle)
-
-    if not isinstance(raw_records, list):
-        raise CatalogError("Catalog source must be a JSON array of records")
-
-    record_type = str(catalog_cfg.get("record_type", "item"))
-    records = [_normalize_record(item, catalog_cfg) for item in raw_records]
-
-    return Catalog(record_type=record_type, records=records)
+    return Catalog(
+        record_type=record_type,
+        plural=plural,
+        records=tuple(_record(row, n, names) for n, row in enumerate(rows, 1)),
+    )

@@ -1,52 +1,31 @@
-"""HTTP middleware for optional MCP API key enforcement."""
+"""One shared key for the whole server, sent as 'Authorization: Bearer <key>'."""
 
 from __future__ import annotations
 
-import secrets
+import hmac
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.middleware import Middleware
-from starlette.requests import Request
+from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-# Open without auth so load balancers and uptime checks still work.
-PUBLIC_PATHS = frozenset({"/", "/health"})
+OPEN_PATHS = frozenset({"/", "/health"})  # for uptime checks
 
 
-class APIKeyMiddleware(BaseHTTPMiddleware):
-    """Reject requests to protected routes when the bearer token does not match."""
+class APIKeyMiddleware:
+    """Answers 401 before any tool runs. Plain ASGI, so streamed answers pass through untouched."""
 
     def __init__(self, app: ASGIApp, api_key: str) -> None:
-        super().__init__(app)
-        self._api_key = api_key
+        if not api_key:
+            raise ValueError("api_key must not be empty")
+        self.app = app
+        self._key = api_key.encode()
 
-    async def dispatch(self, request: Request, call_next):
-        if request.url.path in PUBLIC_PATHS:
-            return await call_next(request)
-
-        auth = request.headers.get("authorization", "")
-        if not auth.lower().startswith("bearer "):
-            return JSONResponse(
-                {
-                    "error": "unauthorized",
-                    "message": "Missing or invalid Authorization header. Use: Bearer <MCP_API_KEY>",
-                },
-                status_code=401,
-            )
-
-        token = auth[7:].strip()
-        if not secrets.compare_digest(token, self._api_key):
-            return JSONResponse(
-                {"error": "unauthorized", "message": "Invalid API key."},
-                status_code=401,
-            )
-
-        return await call_next(request)
-
-
-def build_http_middleware(api_key: str) -> list[Middleware]:
-    """Return Starlette middleware stack when MCP_API_KEY is configured."""
-    if not api_key:
-        return []
-    return [Middleware(APIKeyMiddleware, api_key=api_key)]
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"] not in OPEN_PATHS:
+            scheme, _, token = Headers(scope=scope).get("authorization", "").partition(" ")
+            # Compared as bytes: compare_digest refuses text that is not ASCII.
+            if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip().encode(), self._key):
+                body = {"error": "unauthorized", "message": "Send the server's key: Authorization: Bearer <key>"}
+                await JSONResponse(body, 401, {"WWW-Authenticate": "Bearer"})(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

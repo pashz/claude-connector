@@ -4,6 +4,7 @@
 catalog:
   source_path: data/sample_catalog.json
   record_type: product
+  plural: products
 
   fields:
     id: sku

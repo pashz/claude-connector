@@ -2,14 +2,12 @@ services:
   - type: web
     name: claude-connector
     runtime: python
-    plan: free
+    plan: free # sleeps when idle: the first call after a pause waits for it to wake
     buildCommand: pip install -r requirements.txt
     startCommand: python server.py
     healthCheckPath: /health
     envVars:
-      - key: ANTHROPIC_API_KEY
+      - key: MCP_API_KEY # required: the server does not start on Render without it
         sync: false
-      - key: MCP_API_KEY
+      - key: ANTHROPIC_API_KEY # only for the recommend tool
         sync: false
-      - key: PORT
-        value: "8000"

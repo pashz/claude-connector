@@ -1,126 +1,114 @@
-"""
-Remote MCP server for domain portfolio tools.
+"""A remote MCP server that lets an AI assistant search a catalog and choose from it.
 
-Transport: Streamable HTTP (deployable, network-accessible).
-Data source: config.yaml — swap path + field mapping for a new client catalog.
+Which catalog: config.yaml. How to run it: README.md.
 """
 
-from __future__ import annotations
-
+import logging
 import os
 import sys
-from typing import Any
+from typing import Annotated
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import Field
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
-from auth import build_http_middleware
+from auth import APIKeyMiddleware
 from catalog.loader import Catalog, CatalogError, load_catalog
-from catalog.recommender import recommend_domains as run_recommendation
-from catalog.search import get_record_details, search_records
+from catalog.recommender import Recommendations, RecommendError, Recommender
+from catalog.search import MAX_RESULTS, Record, SearchResult, as_record, search_records
 
-load_dotenv()
-
-HOST = os.environ.get("HOST", "0.0.0.0")
-PORT = int(os.environ.get("PORT", "8000"))
-MCP_API_KEY = os.environ.get("MCP_API_KEY", "")
-
-try:
-    CATALOG: Catalog = load_catalog()
-except CatalogError as exc:
-    print(f"Failed to load catalog: {exc}", file=sys.stderr)
-    sys.exit(1)
-
-mcp = FastMCP(
-    name="Claude Connector — Domain Portfolio",
-    instructions=(
-        "Tools for searching and recommending domains from a curated portfolio. "
-        "Use search_domains for keyword lookup, get_domain_details for a single record, "
-        "and recommend_domains for AI-matched suggestions from a business description."
-    ),
-)
-
-HTTP_MIDDLEWARE = build_http_middleware(MCP_API_KEY)
+VERSION = "2.0.0"
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-@mcp.custom_route("/health", methods=["GET"])
-async def health_check(_request: Request) -> JSONResponse:
-    return JSONResponse(
-        {
-            "status": "ok",
-            "catalog_records": len(CATALOG.records),
-            "record_type": CATALOG.record_type,
-        }
+def create_server(catalog: Catalog, recommender: Recommender | None = None) -> FastMCP:
+    """Builds the server. The tools are named after the catalog, so other data gives other names."""
+    one, many = catalog.record_type, catalog.plural
+    recommender = recommender or Recommender(catalog)
+    example = catalog.records[0].id
+    search_name, details_name, recommend_name = f"search_{many}", f"get_{one}_details", f"recommend_{many}"
+    mcp = FastMCP(
+        name=f"Catalog of {many}",
+        version=VERSION,
+        instructions=(
+            f"Search and choose from a fixed list of {len(catalog.records)} {many}. Start with {search_name}. "
+            f"Use {recommend_name} when the user describes a need in their own words. "
+            f"Only {many} that a tool returned are in the list."
+        ),
     )
+    reads = {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False}
+
+    @mcp.tool(name=search_name, title=f"Search {many}", annotations=reads, description=(
+        f"Find {many} by keyword. Returns the best matches and how many there are in all. "
+        f"It matches words, not meaning: use one to three plain keywords, and try a synonym if little comes back. "
+        f"Categories: {', '.join(catalog.categories)}."))
+    def search(
+        query: Annotated[str, Field(description="Keywords, such as 'home loans'. An ending such as '.io' works too.", min_length=1, max_length=200)],
+        category: Annotated[str | None, Field(description="Only this category. Leave it out to search all.")] = None,
+        limit: Annotated[int, Field(description="How many to return.", ge=1, le=MAX_RESULTS)] = 10,
+    ) -> SearchResult:
+        try:
+            return search_records(catalog, query, category, limit)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(name=details_name, title=f"Look up one {one}", annotations=reads, description=(
+        f"Get everything stored about one {one}, or learn that it is not in the list. Needs the exact id."))
+    def details(id: Annotated[str, Field(description=f"Exact id, such as '{example}'.", min_length=1, max_length=253)]) -> Record:
+        record = catalog.records_by_id.get(id.strip().lower())
+        if record is None:
+            raise ToolError(f"'{id.strip()}' is not in the list. Use {search_name} to find what is.")
+        return as_record(record)
+
+    @mcp.tool(name=recommend_name, title=f"Recommend {many}", annotations={**reads, "idempotentHint": False, "openWorldHint": True}, description=(
+        f"Get up to three {many} that fit a need described in plain words, each with a reason. "
+        f"A second AI model reads the whole list, so it is slower than {search_name} and finds matches by meaning."))
+    async def recommend(
+        need: Annotated[str, Field(description="What it is for, in a sentence or two.", min_length=3, max_length=2000)],
+    ) -> Recommendations:
+        try:
+            return await recommender.recommend(need)
+        except RecommendError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(_: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok", "records": len(catalog.records), "record_type": one})
+
+    @mcp.custom_route("/", methods=["GET"])
+    async def home(_: Request) -> PlainTextResponse:
+        return PlainTextResponse("MCP server. Connect at /mcp. Status at /health.")
+
+    return mcp
 
 
-@mcp.custom_route("/", methods=["GET"])
-async def root(_request: Request) -> PlainTextResponse:
-    return PlainTextResponse(
-        "Claude Connector MCP server. MCP endpoint: /mcp | Health: /health"
-    )
+def http_settings(env: dict[str, str]) -> dict:
+    """Where to listen and with which key. Refuses to be open to the network without a key."""
+    host = env.get("HOST") or ("0.0.0.0" if env.get("RENDER") else "127.0.0.1")
+    key = env.get("MCP_API_KEY", "").strip()
+    if not key and host not in LOCAL_HOSTS:
+        raise SystemExit(f"Refusing to listen on {host} without a key. Set MCP_API_KEY, or HOST=127.0.0.1 for local use.")
+    port = env.get("PORT") or "8000"
+    if not port.isdigit():
+        raise SystemExit(f"PORT must be a number, not '{port}'.")
+    return {"host": host, "port": int(port),
+            "middleware": [Middleware(APIKeyMiddleware, api_key=key)] if key else []}
 
 
-@mcp.tool
-def search_domains(query: str, category: str | None = None) -> dict[str, Any]:
-    """Search the domain portfolio by keyword and optional category filter.
-
-    Args:
-        query: Keywords matched against domain name, category, and tags.
-        category: Optional category filter (e.g. "Technology", "Marketing", "Fintech").
-
-    Returns:
-        Ranked list of matching domains with relevance scores.
-    """
-    if not query or not query.strip():
-        return {
-            "error": "invalid_query",
-            "message": "Query must be a non-empty string.",
-            "results": [],
-        }
-    return search_records(CATALOG, query=query, category=category)
-
-
-@mcp.tool
-def get_domain_details(domain: str) -> dict[str, Any]:
-    """Return full metadata for a single domain in the portfolio.
-
-    Args:
-        domain: Exact domain name (e.g. "aidevelopers.org").
-
-    Returns:
-        Full record metadata, or a structured not-found response.
-    """
-    return get_record_details(CATALOG, domain=domain)
-
-
-@mcp.tool
-async def recommend_domains(business_idea: str) -> dict[str, Any]:
-    """Recommend the top 3 portfolio domains for a free-text business description.
-
-    Uses Claude to reason over category, tags, and brand fit across the full portfolio.
-
-    Args:
-        business_idea: Plain-language description of the business, product, or brand.
-
-    Returns:
-        Top 3 domain recommendations with brief justifications.
-    """
-    if not business_idea or not business_idea.strip():
-        return {
-            "error": "invalid_input",
-            "message": "business_idea must be a non-empty string.",
-            "recommendations": [],
-        }
-    return run_recommendation(CATALOG, business_idea=business_idea)
+def main() -> None:
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    settings = http_settings(dict(os.environ))
+    try:
+        catalog = load_catalog()
+    except CatalogError as exc:
+        sys.exit(f"The catalog could not be loaded. {exc}")
+    create_server(catalog).run(transport="http", stateless_http=True, **settings)
 
 
 if __name__ == "__main__":
-    print(f"Starting MCP server on {HOST}:{PORT} ({len(CATALOG.records)} records loaded)")
-    if MCP_API_KEY:
-        print("MCP_API_KEY is set — /mcp requires Authorization: Bearer <key>")
-    else:
-        print("MCP_API_KEY is not set — /mcp is open (set MCP_API_KEY in production)")
-    mcp.run(transport="http", host=HOST, port=PORT, middleware=HTTP_MIDDLEWARE)
+    main()
